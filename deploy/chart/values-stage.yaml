@@ -2,5 +2,5 @@
 # (newest main-<sha>-<timestamp> build) — do not pin by hand.
 host: stage.podnebnik.org
 image:
-  tag: main-ea85930-1796278217
+  tag: main-bf7a3d6-1796355834
   repository: ghcr.io/podnebnik/website
