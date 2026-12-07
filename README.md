@@ -203,7 +203,7 @@ There used to be a Flask sidecar (`scripts/era5/mk_api.py`) serving the same dat
 | `data/climate-si/sources/mk_collect.py` | Fetches ERA5-Land daily CSVs from the Open-Meteo archive API (18 Slovenian stations) |
 | `data/climate-si/sources/si.yaml` | Station list (name, coordinates, elevation) |
 | `data/climate-si/sources/precompute_datasette.py` | Builds the derived tables (trends, percentiles, tropical days, SPEI, season heatmap) from the collected CSVs |
-| `data/climate-si/data/*.csv` | The committed collection and derived output — both scripts are run by hand today, and the result is committed |
+| `data/climate-si/data/raw/*.csv` | The committed collection, one file per station. Refreshed daily by `.github/workflows/data-refresh.yaml`, which commits a routine update straight to `main` and opens a PR for an unusual one (`check_refresh_diff.py` decides). The derived tables are not committed; they are built into the Datasette image |
 | `deployment/Dockerfile.datasette` | Turns those CSVs into the `climate-si` Datasette image (`invoke create-databases`) |
 
 ### Running the page locally

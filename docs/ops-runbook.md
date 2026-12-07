@@ -181,46 +181,103 @@ The website is a static image built by `.github/workflows/docker-web.yaml` and
   budget **roughly 10–15 minutes**), and stage picks it up automatically. Then
   promote that tag to prod as above.
 
-Do not force-push, and never push directly to `main`.
+Do not force-push, and never push directly to `main`. The one thing that does
+push to `main` is the daily refresh workflow (section 5), and only with a
+validated, routine raw-data commit as a plain fast-forward.
 
-## 5. The weekly-refresh alert fired
+## 5. The daily data refresh
 
-There is a workflow, `.github/workflows/data-refresh.yaml`, that can fetch fresh
-raw data and open a PR. **Its weekly schedule is currently disabled** (commented
-out) and it has never run automatically — see section 7. It can only be started
-by hand, and only by typing a confirmation string. If you get a GitHub issue
-titled **"Weekly data refresh failed"**, it came from that workflow's failure
-alert. Here is how to read and clear it.
+A workflow, `.github/workflows/data-refresh.yaml`, runs once a day (scheduled for
+01:17 UTC; GitHub usually starts it some hours later). It fetches the newest days
+of raw data from Open-Meteo, validates them, and then does one of three things:
 
-- **What the issue means.** The refresh validates the data *inside the job* and
-  opens a PR only if validation passes, so a failure opens no PR. Without this
-  alert, a failed refresh would look identical to a quiet, healthy week — the
-  alert exists precisely to make that failure visible. The issue names the failed
-  step and links the run log. Read the log first.
+- **Routine refresh → commits straight to `main`.** No pull request and no human
+  step. The commit is authored by `github-actions[bot]` and titled
+  `data: daily raw ERA5-Land refresh (<date>)`. The workflow then starts the
+  datasette image build (`docker-data.yaml`) itself, because a commit pushed by
+  a workflow does not trigger other workflows on its own.
+- **Unusual refresh → opens a pull request** titled
+  `Daily raw data refresh (<date>) — needs review`, labelled `data-refresh`.
+  Nothing reaches `main` until a person merges it.
+- **Invalid data or a broken run → fails**, commits nothing, and raises the alert
+  described below.
 
-- **Was raw data written anywhere?** The issue body tells you, but the rule is
-  simple: **only the very last step pushes a branch.** Every earlier failure
-  (fetch, validation, scope check) leaves changes only in the throwaway CI
-  runner, which is discarded — **nothing reaches the repository.** The one
-  exception is a failure *after* the push: then a branch named
-  `data-refresh/<date>-<runid>` exists on origin with the raw commit but no PR.
+"Routine" is decided by `data/climate-si/sources/check_refresh_diff.py`, which
+compares the refreshed files with the previous commit. The full rules and their
+limits are at the top of that file. The main things that make a refresh unusual:
 
-- **Cleaning up an orphan pushed branch.** If the issue says a branch was pushed
-  but no PR opened, inspect it, and delete it if you do not want it:
+- a station did not get exactly the same 1–3 new consecutive days as the others,
+  ending yesterday;
+- any existing row was deleted, or a row older than 18 days changed at all;
+- a station's coordinates or elevations changed;
+- an existing value inside the 15-day refresh window was revised by more than
+  1.5 °C, 15 mm of precipitation, or 0.5 mm of ET0;
+- a new value is outside what that station has seen at that time of year (more
+  than 3 °C beyond its historical range, or a new all-time daily precipitation
+  record).
 
-  ```bash
-  git push origin --delete data-refresh/<date>-<runid>
-  ```
+### A refresh PR is waiting
+
+The PR body starts with **why** it was not committed automatically; the same
+explanation is on the run's summary page. Check those points against the diff.
+An extreme but real weather day (a new rainfall record, for instance) is the
+most likely cause, and is fine to merge. If the data looks wrong, leave the PR
+open: the next day's run re-fetches the same days. If it is still unusual you
+get a new PR; if it now looks routine it is committed to `main` and the old PR
+is closed as superseded.
+
+Merging a refresh PR triggers the datasette image build in the usual way.
+
+### A bad refresh was committed automatically
+
+Treat it like any other bad data commit: revert it with the procedure in
+section 4, "Rolling back a bad number". The next daily run will fetch the same
+days again, so if the source data is still wrong, also stop the refresh from
+re-committing it until the cause is understood: disable the workflow in the
+Actions UI ("Daily data refresh" → "Disable workflow"), and re-enable it
+afterwards.
+
+### The refresh-failure alert fired
+
+A GitHub issue titled **"Daily data refresh failed"** (label `refresh-failure`)
+comes from the workflow's failure alert. Repeat failures add a comment to the
+open issue; close it once the cause is fixed.
+
+- **What the issue means.** A failed run commits nothing and opens no PR, so
+  without this alert it would look identical to a quiet day with no new data.
+  The issue names the failed step and links the run log. Read the log first.
+
+- **Was anything written to the repository?** The issue body tells you which of
+  these applies:
+  - **Nothing.** Every failure up to and including validation leaves changes
+    only in the throwaway CI runner, which is discarded.
+  - **Committed to `main`, image build not started.** The data is in the
+    repository but not yet served. Start the build by hand:
+
+    ```bash
+    gh workflow run docker-data.yaml --ref main
+    ```
+
+  - **Committed to `main` and image build started.** Only the clean-up of older
+    refresh PRs failed; the data is on its way out. Close any stale
+    `data-refresh` PRs by hand.
+  - **A branch was pushed but no PR opened.** A branch named
+    `data-refresh/<date>-<runid>` exists on origin with the raw commit. Inspect
+    it, and delete it if you do not want it:
+
+    ```bash
+    git push origin --delete data-refresh/<date>-<runid>
+    ```
 
 - **Was quota spent?** The fetch step calls Open-Meteo and consumes free-tier
   quota. If the run got past the fetch step (i.e. the failure was in validation
   or later), assume the fetch quota for that run was spent. A run that aborted at
   the confirmation guard fetched nothing.
 
-- **How to retry.** Fix the cause, then re-dispatch the workflow from the Actions
-  UI, typing the confirmation string it asks for. A fresh differential run is
-  safe — it re-fetches only the missing recent days. Do **not** try to force a
-  full re-fetch.
+- **How to retry.** Fix the cause, then either wait for the next daily run or
+  re-dispatch the workflow from the Actions UI, typing the confirmation string
+  it asks for. A fresh differential run is safe — it re-fetches only the missing
+  recent days. Do **not** try to force a full re-fetch.
 
 ## 6. The number is wrong and nobody knows why
 
@@ -252,10 +309,13 @@ non-bugs:
   day-boundary discrepancies against a locally-aggregated source are expected and
   are **not** the bug you are looking for.
 
-- **The weekly refresh workflow exists but is disabled and has never run.** Its
-  schedule is commented out and it requires an explicit typed confirmation to
-  start by hand. So the committed raw data is static — it does not change on its
-  own. If data looks stale, that is why; it is not a broken refresh.
+- **The raw data changes every day without a human commit.** The daily refresh
+  (section 5) commits routine updates to `main` on its own, and each run also
+  revises the last 15 days in place as Open-Meteo replaces preliminary values
+  with final ones. A recent number that differs slightly from yesterday's is
+  expected. If the newest day is missing, check for an open
+  `Daily raw data refresh … — needs review` PR or a `refresh-failure` issue
+  before assuming the refresh is broken.
 
 ## Appendix — dependency-vulnerability (Dependabot) alerts
 

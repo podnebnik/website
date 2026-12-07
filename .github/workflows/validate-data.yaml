@@ -50,9 +50,10 @@ jobs:
       # derived table.
       #
       # T-5.7d: the actual validate_raw.py invocation lives in a composite action so
-      # that this PR gate and the weekly refresh (data-refresh.yaml) validate the raw
-      # inputs against ONE definition. The refresh matters because a PR opened by the
-      # workflow's GITHUB_TOKEN does not trigger this pull_request job, so the refresh
-      # must run the same contract in-job before opening its PR — see data-refresh.yaml.
+      # that this PR gate and the daily refresh (data-refresh.yaml) validate the raw
+      # inputs against ONE definition. The refresh matters because a commit pushed or a
+      # PR opened with the workflow's GITHUB_TOKEN does not trigger this job, so the
+      # refresh must run the same contract in-job before it commits to main or opens
+      # its PR — see data-refresh.yaml.
       - name: Validate raw station inputs
         uses: ./.github/actions/validate-raw-data
