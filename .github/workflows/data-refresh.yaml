@@ -2,8 +2,41 @@ name: "Daily data refresh"
 
 # Daily refresh of the committed raw ERA5-Land station CSVs
 # (data/climate-si/data/raw/<Station>.csv). The job runs mk_collect.py in
-# DIFFERENTIAL mode, validates the result end to end, and opens a PULL REQUEST
-# with raw appends only. It NEVER pushes to main — a human reviews and merges.
+# DIFFERENTIAL mode, validates the result end to end, and then either
+#   * COMMITS IT STRAIGHT TO MAIN, when the refresh looks like every other day's
+#     (check_refresh_diff.py says "routine"), or
+#   * opens a PULL REQUEST for a human, when anything about it is unusual.
+# Invalid data does neither: the run fails and raises the refresh-failure issue.
+# And while a refresh PR is still open, a run does neither and defers to it.
+#
+# WHY A ROUTINE REFRESH DOES NOT WAIT FOR A HUMAN:
+# the daily refresh PRs were being merged as they stood, usually within the hour
+# — the review added a delay and little else. What a reviewer can actually
+# check is "did this refresh change only what a refresh changes?",
+# and check_refresh_diff.py checks exactly that against the previous commit: one
+# new day per station, history outside mk_collect's refresh window byte-identical,
+# no deleted rows or metadata drift, revisions and new values within limits
+# calibrated on that history (replayed over it, 124 of 128 refreshes are routine).
+# The direct commit is the narrow path and the PR is the default: an unusual
+# verdict, a classifier crash, a run dispatched from another branch, main having
+# changed data/climate-si mid-run, or a rejected push all fall back to the PR.
+#
+# ONE REFRESH UNDER REVIEW AT A TIME:
+# while a refresh PR is open, a run commits nothing and opens nothing; it leaves
+# a comment on that PR and succeeds. A later refresh cannot stand in for an open
+# one — the refresh window slides a day per run, so the open PR's oldest rows
+# are never fetched again — and committing past it would strand whatever a human
+# was asked to look at. Merging or closing the PR releases the next run.
+#
+# WHY THIS JOB STARTS docker-data.yaml ITSELF:
+# a push made with the workflow's GITHUB_TOKEN triggers no `on: push` workflow
+# (the same suppression described below for pull requests), so committing to main
+# would otherwise publish nothing. `workflow_dispatch` is exempt from that rule,
+# so after the push this job dispatches the datasette image build. Only that one:
+# the raw CSVs feed the datasette image alone — the website bundle reads its data
+# from datasette at runtime — so build.yaml and docker-web.yaml have nothing to
+# rebuild for a data-only commit. (A human merging a refresh PR still triggers
+# all of them through the ordinary push event.)
 #
 # WHY THE SCHEDULE IS NOW ENABLED (T-5.43, D-29):
 # T-5.7d shipped this workflow deliberately inert behind two conditions, and BOTH
@@ -22,28 +55,30 @@ name: "Daily data refresh"
 # job opens. To keep D-9's guarantee — nothing merges to the raw inputs without
 # validation — this job runs the same raw-input contract (via the shared
 # ./.github/actions/validate-raw-data composite) AND the derived pipeline
-# (precompute_datasette.py, which validates before writing) in-job, and opens
-# the PR only if both pass. Any validation failure fails the run loudly and no
-# PR is opened. The PR body states that it carries no automated checks by design
-# and links this run's log so a reviewer can see exactly what was checked.
+# (precompute_datasette.py, which validates before writing) in-job, and commits
+# or opens the PR only if both pass. Any validation failure fails the run loudly
+# and nothing is committed or opened. The PR body states that it carries no
+# automated checks by design and links this run's log so a reviewer can see
+# exactly what was checked.
 #
 # NO HASH MANIFEST IS CHECKED HERE (T-5.43, D-29). The T-5.17 gate used to hash the
 # LIVE derived output; a daily refresh moves that every day, so gating on it would go
 # red daily and be ignored. The "did the CODE change what the pipeline produces?"
 # question now lives in tests/test_reference_manifest.py, which hashes precompute over
 # a FROZEN fixture and moves only on code changes — and code enters only through human
-# PRs, never a data-only refresh. So this job just validates the new data and opens a
-# clean, mergeable PR; nothing here reddens on a legitimate data move.
+# PRs, never a data-only refresh. So this job just validates the new data and commits
+# it (or opens a clean, mergeable PR); nothing here reddens on a legitimate data move.
 
 on:
   workflow_dispatch:
     inputs:
       confirm:
         description: >
-          Type spend-quota to confirm. A run FETCHES from Open-Meteo and opens a
-          pull request. The scheduled run bypasses this guard (it cannot type);
-          the guard stays on MANUAL dispatch because that is the accident-prone
-          path. Leave blank / any other value and the run aborts.
+          Type spend-quota to confirm. A run FETCHES from Open-Meteo and commits
+          the result to main (or opens a pull request if it looks unusual). The
+          scheduled run bypasses this guard (it cannot type); the guard stays on
+          MANUAL dispatch because that is the accident-prone path. Leave blank /
+          any other value and the run aborts.
         required: true
         default: ''
   schedule:
@@ -60,12 +95,15 @@ concurrency:
   group: data-refresh
   cancel-in-progress: false
 
-# Least privilege: only what opening a PR and alerting needs. `contents: write`
-# creates the refresh branch and commit; `pull-requests: write` opens the PR;
+# Least privilege: only what committing, opening a PR and alerting needs.
+# `contents: write` pushes the refresh commit (to main, or to a refresh branch);
+# `actions: write` dispatches docker-data.yaml after a commit to main (see the
+# header); `pull-requests: write` opens the PR, or comments on one still open;
 # `issues: write` lets the failure-alert step open (or comment on, and label) a
-# refresh-failure issue (T-6.6a). No packages, no id-token, no actions scope.
+# refresh-failure issue (T-6.6a). No packages, no id-token.
 permissions:
   contents: write
+  actions: write
   pull-requests: write
   issues: write
 
@@ -79,7 +117,7 @@ jobs:
       # reserved for the T-4.3b meteo pass, which has landed, and the mixed-
       # timezone stash it warned about is gone. The guard STAYS on manual dispatch
       # because that remains the accident-prone path: a stray click in the Actions
-      # UI still fetches and opens a PR. It runs FIRST, before checkout/uv, and
+      # UI still fetches and commits to main. It runs FIRST, before checkout/uv, and
       # aborts unless the dispatcher typed the exact confirmation string. On a
       # scheduled run this step is skipped, so its outcome is 'skipped' — the
       # failure-alert condition below is written to treat that as "no user error
@@ -94,7 +132,7 @@ jobs:
             echo "::error::Refresh aborted: confirmation input was not 'spend-quota'."
             echo "This guard exists because a MANUAL run is not free or silent:"
             echo "  - it fetches from Open-Meteo (18 light differentials) and"
-            echo "  - it opens a pull request against main."
+            echo "  - it commits the result to main (or opens a pull request)."
             echo "The scheduled daily run does this on its own; dispatch manually"
             echo "only to force an off-schedule refresh."
             echo "Re-dispatch with confirm=spend-quota only if you truly mean it."
@@ -130,13 +168,13 @@ jobs:
       # Derived tables and the intermediate DB are gitignored (T-5.7c), and the
       # requests cache is gitignored (T-5.7d), so a well-behaved run touches only
       # data/climate-si/data/raw/<Station>.csv. Anything else fails the run loudly.
-      # No changes at all -> exit cleanly here without opening an empty PR.
+      # No changes at all -> exit cleanly here without an empty commit or PR.
       - name: Assert only raw CSVs changed, detect scope
         id: scope
         run: |
           changes="$(git status --porcelain)"
           if [ -z "$changes" ]; then
-            echo "No changes produced by the refresh — nothing to open a PR for."
+            echo "No changes produced by the refresh — nothing to commit."
             echo "changed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -145,7 +183,7 @@ jobs:
           paths="$(echo "$changes" | cut -c4-)"
           offending="$(echo "$paths" | grep -vE '^data/climate-si/data/raw/[A-Za-z_]+\.csv$' || true)"
           if [ -n "$offending" ]; then
-            echo "::error::Refresh changed files outside data/climate-si/data/raw/*.csv — refusing to open a PR:"
+            echo "::error::Refresh changed files outside data/climate-si/data/raw/*.csv — refusing to commit:"
             echo "$offending"
             exit 1
           fi
@@ -179,16 +217,215 @@ jobs:
           DATA_DIR: data/climate-si/data/raw
         run: uv run --project data/climate-si/sources python data/climate-si/sources/precompute_datasette.py
 
+      # Routine or unusual? The two validations above only see the final state of the
+      # files. This step compares the refresh with the previous commit (HEAD — nothing
+      # is committed yet) and writes `verdict=routine|unusual`; see the docstring of
+      # check_refresh_diff.py for the rules. It exits 0 for both verdicts, and reports
+      # its own crash as "unusual", so it can only ever send a refresh to a human, not
+      # past one. The explanation goes to the run summary and, on the PR path, into
+      # the PR body.
+      - name: Classify refresh (routine vs unusual)
+        id: classify
+        if: steps.scope.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          uv run --project data/climate-si/sources python \
+            data/climate-si/sources/check_refresh_diff.py \
+            --report-file "${RUNNER_TEMP}/refresh-report.md"
+          cat "${RUNNER_TEMP}/refresh-report.md" >> "$GITHUB_STEP_SUMMARY"
+
+      # Is a refresh PR already waiting for a human? Then this run commits nothing
+      # and opens nothing: it defers to that PR (the "Defer…" step further down).
+      #
+      # Why: each run re-fetches only the trailing refresh window, and the window
+      # slides by a day per run. A change the open PR makes to its oldest rows is
+      # outside the next run's window, so that run cannot see it — compared with main
+      # it can look perfectly routine. Committing it would move main past the PR,
+      # leaving the PR conflicting and the very change a person was asked to look at
+      # stranded in it for good. For the same reason a later refresh can never be
+      # assumed to supersede an open one. So: one refresh under review at a time, and
+      # nothing lands until a person has merged or closed it.
+      #
+      # "A refresh PR" = open, labelled data-refresh, from a data-refresh/… branch —
+      # that is, one this workflow opened.
+      - name: Check for a refresh PR awaiting review
+        id: pending
+        if: steps.scope.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          open="$(gh pr list --repo "$REPO" --label data-refresh --state open \
+            --json number,headRefName \
+            --jq '[.[] | select(.headRefName | startswith("data-refresh/")) | .number]
+                  | sort | map(tostring) | join(" ")')"
+          echo "open=$open" >> "$GITHUB_OUTPUT"
+          if [ -n "$open" ]; then
+            echo "Refresh PR(s) awaiting review: ${open} — this run defers to them."
+          else
+            echo "No refresh PR is awaiting review."
+          fi
+
+      # One commit, used by whichever path follows. `git add` is scoped to the raw
+      # CSVs (the scope step already proved nothing else changed). base_sha is the
+      # commit every check above ran against — the push step needs it to tell whether
+      # main moved under the run.
+      - name: Commit refresh
+        id: commit
+        if: steps.scope.outputs.changed == 'true' && steps.pending.outputs.open == ''
+        run: |
+          set -euo pipefail
+          date_tag="$(date -u +%Y%m%d)"
+          {
+            echo "date_tag=$date_tag"
+            echo "base_sha=$(git rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/climate-si/data/raw/*.csv
+          git commit -m "data: daily raw ERA5-Land refresh (${date_tag})"
+
+      # The direct path: a routine refresh, on a run of main itself, is pushed to
+      # main as a plain fast-forward (never forced — the repo ruleset forbids it and
+      # so does this step). A run dispatched from any other ref takes the PR path.
+      #
+      # main can move during the ~10 minutes this job takes (a merged PR, the
+      # argocd-image-updater write-back). Then the push is rejected and the step
+      # re-fetches main and compares the data/climate-si subtree — raw CSVs, pipeline
+      # code, si.yaml, everything the validations read — at the validated base and at
+      # the new tip. Identical: the validation still holds, so the same file contents
+      # are re-committed on the new tip and pushed again. Different: what was
+      # validated is no longer what would land, so fall back to a PR. So does a push
+      # rejected with main unmoved (a branch rule this job cannot satisfy) or three
+      # lost races. Falling back is not a failure: the step exits 0 with
+      # `fallback_reason` set, and the PR step below runs.
+      - name: Push routine refresh to main
+        id: push_main
+        if: >-
+          steps.scope.outputs.changed == 'true'
+          && steps.pending.outputs.open == ''
+          && steps.classify.outputs.verdict == 'routine'
+          && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          BASE_SHA: ${{ steps.commit.outputs.base_sha }}
+        run: |
+          set -euo pipefail
+          # persist-credentials:false left no git credential — push and fetch over an
+          # explicit tokened URL (GH_TOKEN is masked in logs).
+          remote="https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
+          refresh_commit="$(git rev-parse HEAD)"
+          validated_tree="$(git rev-parse "${BASE_SHA}:data/climate-si")"
+          base="$BASE_SHA"
+          fallback="the push to main was rejected three times in a row because main kept moving"
+
+          published() {
+            {
+              echo "pushed=true"
+              echo "sha=$1"
+            } >> "$GITHUB_OUTPUT"
+            echo "Committed the refresh to main as $1."
+            exit 0
+          }
+
+          for attempt in 1 2 3; do
+            head="$(git rev-parse HEAD)"
+            if git push "$remote" HEAD:refs/heads/main; then
+              published "$head"
+            fi
+            echo "Push to main failed (attempt ${attempt}) — checking where main is."
+
+            git fetch --depth=1 "$remote" main
+            tip="$(git rev-parse FETCH_HEAD)"
+            # A push can report failure after the remote has taken it (a connection
+            # dropped on the way back). main is then this very commit: it is
+            # published, and must get its image build — not a PR with nothing in it.
+            if [ "$tip" = "$head" ]; then
+              published "$head"
+            fi
+            if [ "$tip" = "$base" ]; then
+              fallback="the push to main was rejected although main had not moved (a branch rule this workflow cannot satisfy?)"
+              break
+            fi
+            if [ "$(git rev-parse "${tip}:data/climate-si")" != "$validated_tree" ]; then
+              fallback="main changed data/climate-si while this run was validating, so the checks no longer cover what would be committed"
+              break
+            fi
+
+            # Same validated inputs on the new tip: re-create the commit there. A file
+            # checkout, not a rebase — the clone is shallow, and the refresh owns
+            # these files outright (the subtree was just proven unchanged).
+            git checkout --quiet --detach "$tip"
+            git checkout --quiet "$refresh_commit" -- data/climate-si/data/raw
+            git commit --quiet -C "$refresh_commit"
+            base="$tip"
+          done
+
+          echo "Not committing to main: ${fallback}. Falling back to a pull request."
+          # If the loop re-created the commit on a newer tip, HEAD is that commit; the
+          # PR step branches from HEAD either way.
+          echo "fallback_reason=${fallback}" >> "$GITHUB_OUTPUT"
+
+      # The commit is on main but, pushed with GITHUB_TOKEN, it triggered nothing
+      # (see the header). Start the datasette image build — the only consumer of the
+      # raw CSVs — so the new day is actually served.
+      - name: Trigger datasette image build
+        id: dispatch
+        if: steps.push_main.outputs.pushed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: gh workflow run docker-data.yaml --repo "$REPO" --ref main
+
+      # --- Deferring: a refresh PR is already open (see the pending step). --------
+      # Nothing is committed or pushed. The waiting PR gets one comment per run
+      # saying a refresh was held back because of it and how to release it — so the
+      # thing that is blocking the data says so, daily, where the person who has to
+      # act will see it. The job still succeeds: waiting on a review is not a failure.
+      - name: Defer to the open refresh PR
+        id: defer
+        if: steps.scope.outputs.changed == 'true' && steps.pending.outputs.open != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          OPEN_PRS: ${{ steps.pending.outputs.open }}
+          VERDICT: ${{ steps.classify.outputs.verdict }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          cat > "${RUNNER_TEMP}/defer-comment.md" <<EOF
+          A newer daily refresh was fetched and validated, but it was **not committed and no new PR was opened**, because this refresh PR is still open. Only one refresh is under review at a time: a later run no longer re-fetches the oldest rows this PR changes, so committing past it could strand them.
+
+          - **To accept this PR's data:** merge it.
+          - **To reject it:** close it.
+
+          Either way the next daily run resumes on its own; to refresh sooner, run the \`Daily data refresh\` workflow by hand. Compared with \`main\`, today's refresh was classified as **${VERDICT}** — details in the run summary: ${RUN_URL}
+          EOF
+          for number in $OPEN_PRS; do
+            gh pr comment "$number" --repo "$REPO" --body-file "${RUNNER_TEMP}/defer-comment.md"
+          done
+          {
+            echo ""
+            echo "**Deferred:** nothing was committed, because refresh PR(s) ${OPEN_PRS} still await review."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # --- The PR path: no refresh PR is open, and nothing was committed to main. --
+      # An unusual verdict, a run from another ref, or a push that fell back.
+      #
       # Open the PR with first-party tooling only (git + gh) — no third-party action,
       # so no extra pinned supply-chain dependency. Unique dated branch per run means a
-      # plain push, never a force-push. `git add` is scoped to the raw CSVs (the scope
-      # step already proved nothing else changed). If gh/push fails, the run fails loudly.
+      # plain push, never a force-push. If gh/push fails, the run fails loudly.
       # Ensure the PR label exists BEFORE `gh pr create --label` — gh resolves
       # label names to node IDs and aborts before creating the PR if the name is
       # unknown, which on a first run (empty repo) would fetch ~20 min, push the
       # branch, then fail at creation and leave an orphan branch with no PR.
       - name: Ensure data-refresh label
-        if: steps.scope.outputs.changed == 'true'
+        if: >-
+          steps.scope.outputs.changed == 'true'
+          && steps.pending.outputs.open == ''
+          && steps.push_main.outputs.pushed != 'true'
         uses: ./.github/actions/ensure-label
         with:
           name: data-refresh
@@ -196,32 +433,47 @@ jobs:
           description: "Automated: daily raw ERA5-Land refresh PR"
           token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Open pull request with raw appends
+      - name: Open pull request for an unusual refresh
         id: open_pr
-        if: steps.scope.outputs.changed == 'true'
+        if: >-
+          steps.scope.outputs.changed == 'true'
+          && steps.pending.outputs.open == ''
+          && steps.push_main.outputs.pushed != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           SERVER_URL: ${{ github.server_url }}
           RUN_ID: ${{ github.run_id }}
+          RUN_REF: ${{ github.ref }}
           STATIONS: ${{ steps.scope.outputs.stations }}
           COUNT: ${{ steps.scope.outputs.count }}
+          DATE_TAG: ${{ steps.commit.outputs.date_tag }}
+          VERDICT: ${{ steps.classify.outputs.verdict }}
+          FALLBACK_REASON: ${{ steps.push_main.outputs.fallback_reason }}
         run: |
           set -euo pipefail
-          date_tag="$(date -u +%Y%m%d)"
-          branch="data-refresh/${date_tag}-${RUN_ID}"
+          branch="data-refresh/${DATE_TAG}-${RUN_ID}"
           run_url="${SERVER_URL}/${REPO}/actions/runs/${RUN_ID}"
+
+          # Why a human is being asked: the classifier's reasons, or — for a refresh
+          # it found routine — what kept the commit off main. Worked out before
+          # anything is pushed, so nothing here can strand a branch.
+          if [ "$VERDICT" != "routine" ]; then
+            why="$(cat "${RUNNER_TEMP}/refresh-report.md" 2>/dev/null \
+              || echo "The classifier left no report — see the run log.")"
+          elif [ -n "$FALLBACK_REASON" ]; then
+            why="The refresh itself was classified as **routine**, but ${FALLBACK_REASON}."
+          else
+            why="The refresh itself was classified as **routine**, but this run was dispatched from \`${RUN_REF}\`; only a run of \`main\` commits directly."
+          fi
 
           # Record the branch name for the failure-alert step BEFORE the push, so
           # that if a later command aborts, the alert can name the branch. Outputs
           # written to $GITHUB_OUTPUT survive a subsequent step failure.
           echo "branch=$branch" >> "$GITHUB_OUTPUT"
 
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # The refresh commit already exists (Commit refresh step); name it.
           git switch -c "$branch"
-          git add data/climate-si/data/raw/*.csv
-          git commit -m "data: daily raw ERA5-Land refresh (${date_tag})"
 
           # persist-credentials:false left no git credential — push over an explicit
           # tokened URL (GH_TOKEN is masked in logs). A new branch each run = plain push.
@@ -229,14 +481,18 @@ jobs:
 
           # The push landed. Record it so that if `gh pr create` below fails, the
           # alert step reports a pushed-but-PR-less orphan branch, not "nothing
-          # written". This is the one partial state that leaves data on origin.
+          # written".
           echo "pushed=true" >> "$GITHUB_OUTPUT"
 
-          cat > /tmp/pr-body.md <<EOF
-          ## Daily raw data refresh
+          cat > "${RUNNER_TEMP}/pr-body.md" <<EOF
+          ## Daily raw data refresh — needs a human
 
           Differential refresh of the committed ERA5-Land raw station CSVs
-          (\`mk_collect.py\`, no \`--force-refresh\`). This PR contains **raw appends only**.
+          (\`mk_collect.py\`, no \`--force-refresh\`). A routine refresh is committed
+          straight to \`main\`; this one was not.
+
+          ### Why this was not committed automatically
+          ${why}
 
           - **Stations changed (${COUNT}):** ${STATIONS}
           - **Scope asserted:** only \`data/climate-si/data/raw/*.csv\` were modified.
@@ -257,26 +513,35 @@ jobs:
           **Run log (what was checked):** ${run_url}
 
           ### A human must review before merge
-          Confirm the appended dates/values look right, then merge. Merging to \`main\`
-          triggers the normal build + datasette image (which re-validates).
+          Check the points listed above against the diff, then merge if the data is
+          right. Merging to \`main\` triggers the normal build + datasette image (which
+          re-validates).
+
+          **While this PR is open, the daily refresh commits nothing** and opens no
+          further PR — it only leaves a comment here. Merge this PR to accept its
+          data, or close it to reject it; the next daily run then resumes.
           EOF
 
           gh pr create \
             --base main \
             --head "$branch" \
-            --title "Daily raw data refresh (${date_tag})" \
-            --body-file /tmp/pr-body.md \
+            --title "Daily raw data refresh (${DATE_TAG}) — needs review" \
+            --body-file "${RUNNER_TEMP}/pr-body.md" \
             --label data-refresh
 
       # --- Failure alerting (T-6.6a) ------------------------------------------
-      # D-19 makes the refresh validate in-job and open NO PR on failure, which
-      # makes "a real failure" indistinguishable from "no new data today" unless a
-      # human happens to watch the run. This step closes that gap and was the HARD
-      # prerequisite (D-19) for enabling the `schedule:` block (done in T-5.43).
+      # D-19 makes the refresh validate in-job and commit or open NOTHING on failure,
+      # which makes "a real failure" indistinguishable from "no new data today"
+      # unless a human happens to watch the run. This step closes that gap and was
+      # the HARD prerequisite (D-19) for enabling the `schedule:` block (done in
+      # T-5.43).
       #
       # Fires on ANY real INCIDENT (fetch, scope-assert, validate-raw, precompute,
-      # PR-open, or an infra failure of checkout/setup-uv). Deliberately does NOT
-      # fire in two cases:
+      # classify, the open-PR check, commit, push-to-main, image-build dispatch,
+      # deferral comment, PR-open, or an infra failure of checkout/setup-uv). An
+      # UNUSUAL refresh is not an incident — it opens a PR and the job succeeds —
+      # and neither is a refresh deferred to an open PR. Deliberately does NOT fire
+      # in two cases:
       #   * the confirmation guard aborted — `steps.confirm.outcome == 'failure'`
       #     means someone dispatched manually without typing `spend-quota`; that is
       #     a user error, not an incident. NOTE the condition tests `!= 'failure'`,
@@ -285,11 +550,12 @@ jobs:
       #     scheduled incident — the exact coupling T-5.43 had to fix when the guard
       #     became dispatch-only;
       #   * the job SUCCEEDED — which includes the legitimate "nothing changed, no
-      #     PR" path, where the scope step exits 0 and `failure()` is false.
+      #     commit" path, where the scope step exits 0 and `failure()` is false.
       # Dedupe: repeat incidents COMMENT on the one open `refresh-failure` issue
       # rather than opening a new one, so a stuck refresh cannot produce 365 issues.
       # The body names the failed step, links the run, and — critically — states
-      # whether anything was written to origin (only the PR step pushes). Ensure the
+      # whether anything was written to origin: a commit on main (and whether its
+      # image build was started), an orphan PR branch, or nothing. Ensure the
       # dedupe label exists via the SAME action the PR label uses, so there is one
       # way to ensure a label, not two copies (D-18/D-19).
       - name: Ensure refresh-failure label
@@ -313,7 +579,15 @@ jobs:
           SCOPE_OUTCOME: ${{ steps.scope.outcome }}
           VALIDATE_RAW_OUTCOME: ${{ steps.validate_raw.outcome }}
           PRECOMPUTE_OUTCOME: ${{ steps.precompute.outcome }}
+          CLASSIFY_OUTCOME: ${{ steps.classify.outcome }}
+          PENDING_OUTCOME: ${{ steps.pending.outcome }}
+          COMMIT_OUTCOME: ${{ steps.commit.outcome }}
+          PUSH_MAIN_OUTCOME: ${{ steps.push_main.outcome }}
+          DISPATCH_OUTCOME: ${{ steps.dispatch.outcome }}
+          DEFER_OUTCOME: ${{ steps.defer.outcome }}
           OPEN_PR_OUTCOME: ${{ steps.open_pr.outcome }}
+          MAIN_PUSHED: ${{ steps.push_main.outputs.pushed }}
+          MAIN_SHA: ${{ steps.push_main.outputs.sha }}
           PR_BRANCH: ${{ steps.open_pr.outputs.branch }}
           PR_PUSHED: ${{ steps.open_pr.outputs.pushed }}
         run: |
@@ -333,30 +607,46 @@ jobs:
             failed="Validate raw station inputs (validate_raw.py)"
           elif [ "$PRECOMPUTE_OUTCOME" = "failure" ]; then
             failed="Validate derived pipeline (precompute_datasette.py)"
+          elif [ "$CLASSIFY_OUTCOME" = "failure" ]; then
+            failed="Classify refresh (check_refresh_diff.py)"
+          elif [ "$PENDING_OUTCOME" = "failure" ]; then
+            failed="Check for a refresh PR awaiting review"
+          elif [ "$COMMIT_OUTCOME" = "failure" ]; then
+            failed="Commit refresh"
+          elif [ "$PUSH_MAIN_OUTCOME" = "failure" ]; then
+            failed="Push routine refresh to main"
+          elif [ "$DISPATCH_OUTCOME" = "failure" ]; then
+            failed="Trigger datasette image build (docker-data.yaml)"
+          elif [ "$DEFER_OUTCOME" = "failure" ]; then
+            failed="Defer to the open refresh PR (commenting on it)"
           elif [ "$OPEN_PR_OUTCOME" = "failure" ]; then
-            failed="Open pull request with raw appends"
+            failed="Open pull request for an unusual refresh"
           else
             failed="Unknown — no step reported failure; read the run log"
           fi
 
-          # Was anything written to origin? Only the PR step pushes; it records
-          # branch + pushed via step outputs. Every earlier failure leaves changes
-          # solely in the ephemeral runner working tree, which is discarded — so
-          # nothing persists to the repository.
-          if [ "${PR_PUSHED:-}" = "true" ]; then
+          # Was anything written to origin? Two steps push, and each records what it
+          # did via step outputs: the push to main (pushed + sha) and the PR step
+          # (branch + pushed). Every earlier failure leaves changes solely in the
+          # ephemeral runner working tree, which is discarded — so nothing persists
+          # to the repository. (After a push to main only the image-build dispatch
+          # can still fail, so "pushed to main" here means "and not dispatched".)
+          if [ "${MAIN_PUSHED:-}" = "true" ]; then
+            raw_state="⚠️ **The refresh WAS committed to \`main\` as \`${MAIN_SHA}\`, but the datasette image build was NOT started** — the served data is still the previous day's. Start it by hand: \`gh workflow run docker-data.yaml --ref main\`."
+          elif [ "${PR_PUSHED:-}" = "true" ]; then
             raw_state="⚠️ **A branch WAS pushed to origin: \`${PR_BRANCH}\`.** It carries this run's raw-CSV commit, but because the failure was in the PR step **no pull request was opened** — the branch is orphaned. Inspect it, then delete if unwanted: \`git push origin --delete ${PR_BRANCH}\`."
           elif [ -n "${PR_BRANCH:-}" ]; then
             raw_state="The push did **not** complete. Branch \`${PR_BRANCH}\` existed only in the discarded runner — **nothing was written to the repository.**"
           else
-            raw_state="**Nothing was written to the repository.** mk_collect.py may have modified raw CSVs in the runner's working tree, but that tree is ephemeral and is discarded with the runner — no branch reached origin."
+            raw_state="**Nothing was written to the repository.** mk_collect.py may have modified raw CSVs in the runner's working tree, but that tree is ephemeral and is discarded with the runner — no commit or branch reached origin."
           fi
 
           cat > "${RUNNER_TEMP}/issue-body.md" <<EOF
           ## Daily data refresh FAILED
 
           The \`Daily data refresh\` run did not complete. Under D-19 the refresh
-          validates in-job and opens **no PR** on failure, so this would otherwise
-          be silent — hence this issue.
+          validates in-job and commits or opens **nothing** on failure, so this
+          would otherwise be silent — hence this issue.
 
           - **Failed step:** ${failed}
           - **Run:** ${RUN_URL} (attempt ${RUN_ATTEMPT})
@@ -364,9 +654,11 @@ jobs:
 
           ### What an on-call person should do
           1. Open the run log above and read the failed step.
-          2. If a branch was pushed (see above), inspect or delete it — it is
+          2. If the refresh was committed to \`main\` without its image build (see
+             above), start the build with the command given there.
+          3. If a branch was pushed (see above), inspect or delete it — it is
              behind no PR and is not cleaned up automatically.
-          3. mk_collect.py writes one CSV per station, so a mid-fetch failure can
+          4. mk_collect.py writes one CSV per station, so a mid-fetch failure can
              leave partial appends in the (now-discarded) runner tree; once the
              cause is fixed, a fresh differential re-dispatch is safe.
 
