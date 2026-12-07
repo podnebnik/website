@@ -202,6 +202,9 @@ of raw data from Open-Meteo, validates them, and then does one of three things:
 - **Invalid data or a broken run → fails**, commits nothing, and raises the alert
   described below.
 
+One exception to the first two: while an earlier refresh PR is still open, a run
+does neither and waits for that PR (see "A refresh PR is waiting").
+
 "Routine" is decided by `data/climate-si/sources/check_refresh_diff.py`, which
 compares the refreshed files with the previous commit. The full rules and their
 limits are at the top of that file. The main things that make a refresh unusual:
@@ -219,17 +222,26 @@ limits are at the top of that file. The main things that make a refresh unusual:
 
 ### A refresh PR is waiting
 
-The PR body starts with **why** it was not committed automatically; the same
-explanation is on the run's summary page. Check those points against the diff.
-An extreme but real weather day (a new rainfall record, for instance) is the
-most likely cause, and is fine to merge. If the data looks wrong, leave the PR
-open: the next day's run re-fetches the same days. If it is still unusual you
-get a new PR; if it now looks routine it is committed to `main` and the old PR
-is closed as superseded. (Only a PR that holds nothing but the one refresh
-commit is closed this way. A refresh PR opened from another branch also carries
-that branch's commits and stays open until a person deals with it.)
+**While a refresh PR is open, the data stops updating.** Each later daily run
+still fetches and validates, but commits nothing and opens no second PR; it
+leaves a comment on the open PR and succeeds. This is deliberate. A later run
+no longer re-fetches the oldest rows the open PR changes, so letting it commit
+would leave those changes stranded in a PR that can no longer be merged. The PR
+has to be decided, one way or the other:
 
-Merging a refresh PR triggers the datasette image build in the usual way.
+- **The data is right → merge it.** The PR body starts with **why** it was not
+  committed automatically; the same explanation is on the run's summary page.
+  Check those points against the diff. An extreme but real weather day (a new
+  rainfall record, for instance) is the most likely cause, and is fine to merge.
+  Merging triggers the datasette image build in the usual way.
+- **The data is wrong → close it.** The next run fetches the recent days again.
+  If the source has been corrected the refresh is committed as routine;
+  otherwise you get a fresh PR.
+
+After either, the next daily run resumes on its own. To refresh sooner, run the
+"Daily data refresh" workflow by hand from the Actions UI. If the PR waited more
+than three days, the catch-up refresh adds more days than a routine one may, so
+it arrives as one more PR; merge it and the daily commits continue.
 
 ### A bad refresh was committed automatically
 
@@ -261,9 +273,6 @@ open issue; close it once the cause is fixed.
     gh workflow run docker-data.yaml --ref main
     ```
 
-  - **Committed to `main` and image build started.** Only the clean-up of older
-    refresh PRs failed; the data is on its way out. Close any stale
-    `data-refresh` PRs by hand.
   - **A branch was pushed but no PR opened.** A branch named
     `data-refresh/<date>-<runid>` exists on origin with the raw commit. Inspect
     it, and delete it if you do not want it:
@@ -316,9 +325,10 @@ non-bugs:
   (section 5) commits routine updates to `main` on its own, and each run also
   revises the last 15 days in place as Open-Meteo replaces preliminary values
   with final ones. A recent number that differs slightly from yesterday's is
-  expected. If the newest day is missing, check for an open
-  `Daily raw data refresh … — needs review` PR or a `refresh-failure` issue
-  before assuming the refresh is broken.
+  expected. If the newest days are missing, check for an open
+  `Daily raw data refresh … — needs review` PR (it pauses the daily commits
+  until it is merged or closed) or a `refresh-failure` issue before assuming the
+  refresh is broken.
 
 ## Appendix — dependency-vulnerability (Dependabot) alerts
 

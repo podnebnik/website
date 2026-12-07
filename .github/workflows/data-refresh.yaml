@@ -7,6 +7,7 @@ name: "Daily data refresh"
 #     (check_refresh_diff.py says "routine"), or
 #   * opens a PULL REQUEST for a human, when anything about it is unusual.
 # Invalid data does neither: the run fails and raises the refresh-failure issue.
+# And while a refresh PR is still open, a run does neither and defers to it.
 #
 # WHY A ROUTINE REFRESH DOES NOT WAIT FOR A HUMAN:
 # the daily refresh PRs were being merged as they stood, usually within the hour
@@ -19,6 +20,13 @@ name: "Daily data refresh"
 # The direct commit is the narrow path and the PR is the default: an unusual
 # verdict, a classifier crash, a run dispatched from another branch, main having
 # changed data/climate-si mid-run, or a rejected push all fall back to the PR.
+#
+# ONE REFRESH UNDER REVIEW AT A TIME:
+# while a refresh PR is open, a run commits nothing and opens nothing; it leaves
+# a comment on that PR and succeeds. A later refresh cannot stand in for an open
+# one — the refresh window slides a day per run, so the open PR's oldest rows
+# are never fetched again — and committing past it would strand whatever a human
+# was asked to look at. Merging or closing the PR releases the next run.
 #
 # WHY THIS JOB STARTS docker-data.yaml ITSELF:
 # a push made with the workflow's GITHUB_TOKEN triggers no `on: push` workflow
@@ -90,7 +98,7 @@ concurrency:
 # Least privilege: only what committing, opening a PR and alerting needs.
 # `contents: write` pushes the refresh commit (to main, or to a refresh branch);
 # `actions: write` dispatches docker-data.yaml after a commit to main (see the
-# header); `pull-requests: write` opens the PR and closes superseded ones;
+# header); `pull-requests: write` opens the PR, or comments on one still open;
 # `issues: write` lets the failure-alert step open (or comment on, and label) a
 # refresh-failure issue (T-6.6a). No packages, no id-token.
 permissions:
@@ -226,13 +234,46 @@ jobs:
             --report-file "${RUNNER_TEMP}/refresh-report.md"
           cat "${RUNNER_TEMP}/refresh-report.md" >> "$GITHUB_STEP_SUMMARY"
 
+      # Is a refresh PR already waiting for a human? Then this run commits nothing
+      # and opens nothing: it defers to that PR (the "Defer…" step further down).
+      #
+      # Why: each run re-fetches only the trailing refresh window, and the window
+      # slides by a day per run. A change the open PR makes to its oldest rows is
+      # outside the next run's window, so that run cannot see it — compared with main
+      # it can look perfectly routine. Committing it would move main past the PR,
+      # leaving the PR conflicting and the very change a person was asked to look at
+      # stranded in it for good. For the same reason a later refresh can never be
+      # assumed to supersede an open one. So: one refresh under review at a time, and
+      # nothing lands until a person has merged or closed it.
+      #
+      # "A refresh PR" = open, labelled data-refresh, from a data-refresh/… branch —
+      # that is, one this workflow opened.
+      - name: Check for a refresh PR awaiting review
+        id: pending
+        if: steps.scope.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          open="$(gh pr list --repo "$REPO" --label data-refresh --state open \
+            --json number,headRefName \
+            --jq '[.[] | select(.headRefName | startswith("data-refresh/")) | .number]
+                  | sort | map(tostring) | join(" ")')"
+          echo "open=$open" >> "$GITHUB_OUTPUT"
+          if [ -n "$open" ]; then
+            echo "Refresh PR(s) awaiting review: ${open} — this run defers to them."
+          else
+            echo "No refresh PR is awaiting review."
+          fi
+
       # One commit, used by whichever path follows. `git add` is scoped to the raw
       # CSVs (the scope step already proved nothing else changed). base_sha is the
       # commit every check above ran against — the push step needs it to tell whether
       # main moved under the run.
       - name: Commit refresh
         id: commit
-        if: steps.scope.outputs.changed == 'true'
+        if: steps.scope.outputs.changed == 'true' && steps.pending.outputs.open == ''
         run: |
           set -euo pipefail
           date_tag="$(date -u +%Y%m%d)"
@@ -263,6 +304,7 @@ jobs:
         id: push_main
         if: >-
           steps.scope.outputs.changed == 'true'
+          && steps.pending.outputs.open == ''
           && steps.classify.outputs.verdict == 'routine'
           && github.ref == 'refs/heads/main'
         env:
@@ -337,45 +379,39 @@ jobs:
           REPO: ${{ github.repository }}
         run: gh workflow run docker-data.yaml --repo "$REPO" --ref main
 
-      # An earlier unusual refresh may have left a PR open. Every refresh rewrites the
-      # same trailing rows, so once a newer one is on main that PR can only conflict
-      # — and its content is superseded: this run re-fetched the same days and found
-      # them routine. Close it and delete its branch, saying why.
-      #
-      # That reasoning holds only for a PR that is nothing but one refresh of main,
-      # so only such a PR is closed: its branch is one this workflow created
-      # (data-refresh/…), it carries exactly ONE commit, and that commit touches
-      # raw station CSVs only. A refresh dispatched from another branch produces a PR
-      # that also carries that branch's own commits (a historical correction, say);
-      # no later refresh supersedes those, so it is left open for a human.
-      #
-      # `!cancelled()`: the refresh is on main whether or not the image-build
-      # dispatch just above succeeded, so a dispatch failure must not skip this.
-      - name: Close superseded refresh PRs
-        id: close_superseded
-        if: ${{ !cancelled() && steps.push_main.outputs.pushed == 'true' }}
+      # --- Deferring: a refresh PR is already open (see the pending step). --------
+      # Nothing is committed or pushed. The waiting PR gets one comment per run
+      # saying a refresh was held back because of it and how to release it — so the
+      # thing that is blocking the data says so, daily, where the person who has to
+      # act will see it. The job still succeeds: waiting on a review is not a failure.
+      - name: Defer to the open refresh PR
+        id: defer
+        if: steps.scope.outputs.changed == 'true' && steps.pending.outputs.open != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
-          SHA: ${{ steps.push_main.outputs.sha }}
+          OPEN_PRS: ${{ steps.pending.outputs.open }}
+          VERDICT: ${{ steps.classify.outputs.verdict }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          gh pr list --repo "$REPO" --label data-refresh --state open \
-            --json number,headRefName,commits,files \
-            --jq '.[]
-              | select(.headRefName | startswith("data-refresh/"))
-              | select((.commits | length) == 1)
-              | select((.files | length) > 0)
-              | select(all(.files[]; .path | test("^data/climate-si/data/raw/[A-Za-z_]+\\.csv$")))
-              | "\(.number) \(.headRefName)"' |
-          while read -r number branch; do
-            echo "Closing superseded refresh PR #${number} (${branch})."
-            gh pr close "$number" --repo "$REPO" --comment \
-              "Superseded: a newer refresh covering the same days was classified as routine and committed directly to \`main\` as ${SHA}." < /dev/null
-            gh api -X DELETE "repos/${REPO}/git/refs/heads/${branch}" < /dev/null
-          done
+          cat > "${RUNNER_TEMP}/defer-comment.md" <<EOF
+          A newer daily refresh was fetched and validated, but it was **not committed and no new PR was opened**, because this refresh PR is still open. Only one refresh is under review at a time: a later run no longer re-fetches the oldest rows this PR changes, so committing past it could strand them.
 
-      # --- The PR path: anything that was not committed to main above. ---------
+          - **To accept this PR's data:** merge it.
+          - **To reject it:** close it.
+
+          Either way the next daily run resumes on its own; to refresh sooner, run the \`Daily data refresh\` workflow by hand. Compared with \`main\`, today's refresh was classified as **${VERDICT}** — details in the run summary: ${RUN_URL}
+          EOF
+          for number in $OPEN_PRS; do
+            gh pr comment "$number" --repo "$REPO" --body-file "${RUNNER_TEMP}/defer-comment.md"
+          done
+          {
+            echo ""
+            echo "**Deferred:** nothing was committed, because refresh PR(s) ${OPEN_PRS} still await review."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # --- The PR path: no refresh PR is open, and nothing was committed to main. --
       # An unusual verdict, a run from another ref, or a push that fell back.
       #
       # Open the PR with first-party tooling only (git + gh) — no third-party action,
@@ -386,7 +422,10 @@ jobs:
       # unknown, which on a first run (empty repo) would fetch ~20 min, push the
       # branch, then fail at creation and leave an orphan branch with no PR.
       - name: Ensure data-refresh label
-        if: steps.scope.outputs.changed == 'true' && steps.push_main.outputs.pushed != 'true'
+        if: >-
+          steps.scope.outputs.changed == 'true'
+          && steps.pending.outputs.open == ''
+          && steps.push_main.outputs.pushed != 'true'
         uses: ./.github/actions/ensure-label
         with:
           name: data-refresh
@@ -396,7 +435,10 @@ jobs:
 
       - name: Open pull request for an unusual refresh
         id: open_pr
-        if: steps.scope.outputs.changed == 'true' && steps.push_main.outputs.pushed != 'true'
+        if: >-
+          steps.scope.outputs.changed == 'true'
+          && steps.pending.outputs.open == ''
+          && steps.push_main.outputs.pushed != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
@@ -473,9 +515,11 @@ jobs:
           ### A human must review before merge
           Check the points listed above against the diff, then merge if the data is
           right. Merging to \`main\` triggers the normal build + datasette image (which
-          re-validates). If you leave this open and a later refresh turns out routine,
-          that run commits to \`main\` and closes this PR as superseded — provided
-          this PR holds nothing but the one refresh commit.
+          re-validates).
+
+          **While this PR is open, the daily refresh commits nothing** and opens no
+          further PR — it only leaves a comment here. Merge this PR to accept its
+          data, or close it to reject it; the next daily run then resumes.
           EOF
 
           gh pr create \
@@ -493,10 +537,11 @@ jobs:
       # T-5.43).
       #
       # Fires on ANY real INCIDENT (fetch, scope-assert, validate-raw, precompute,
-      # classify, commit, push-to-main, image-build dispatch, PR clean-up, PR-open,
-      # or an infra failure of checkout/setup-uv). An UNUSUAL refresh is not an
-      # incident — it opens a PR and the job succeeds. Deliberately does NOT fire in
-      # two cases:
+      # classify, the open-PR check, commit, push-to-main, image-build dispatch,
+      # deferral comment, PR-open, or an infra failure of checkout/setup-uv). An
+      # UNUSUAL refresh is not an incident — it opens a PR and the job succeeds —
+      # and neither is a refresh deferred to an open PR. Deliberately does NOT fire
+      # in two cases:
       #   * the confirmation guard aborted — `steps.confirm.outcome == 'failure'`
       #     means someone dispatched manually without typing `spend-quota`; that is
       #     a user error, not an incident. NOTE the condition tests `!= 'failure'`,
@@ -535,10 +580,11 @@ jobs:
           VALIDATE_RAW_OUTCOME: ${{ steps.validate_raw.outcome }}
           PRECOMPUTE_OUTCOME: ${{ steps.precompute.outcome }}
           CLASSIFY_OUTCOME: ${{ steps.classify.outcome }}
+          PENDING_OUTCOME: ${{ steps.pending.outcome }}
           COMMIT_OUTCOME: ${{ steps.commit.outcome }}
           PUSH_MAIN_OUTCOME: ${{ steps.push_main.outcome }}
           DISPATCH_OUTCOME: ${{ steps.dispatch.outcome }}
-          CLOSE_SUPERSEDED_OUTCOME: ${{ steps.close_superseded.outcome }}
+          DEFER_OUTCOME: ${{ steps.defer.outcome }}
           OPEN_PR_OUTCOME: ${{ steps.open_pr.outcome }}
           MAIN_PUSHED: ${{ steps.push_main.outputs.pushed }}
           MAIN_SHA: ${{ steps.push_main.outputs.sha }}
@@ -563,14 +609,16 @@ jobs:
             failed="Validate derived pipeline (precompute_datasette.py)"
           elif [ "$CLASSIFY_OUTCOME" = "failure" ]; then
             failed="Classify refresh (check_refresh_diff.py)"
+          elif [ "$PENDING_OUTCOME" = "failure" ]; then
+            failed="Check for a refresh PR awaiting review"
           elif [ "$COMMIT_OUTCOME" = "failure" ]; then
             failed="Commit refresh"
           elif [ "$PUSH_MAIN_OUTCOME" = "failure" ]; then
             failed="Push routine refresh to main"
           elif [ "$DISPATCH_OUTCOME" = "failure" ]; then
             failed="Trigger datasette image build (docker-data.yaml)"
-          elif [ "$CLOSE_SUPERSEDED_OUTCOME" = "failure" ]; then
-            failed="Close superseded refresh PRs"
+          elif [ "$DEFER_OUTCOME" = "failure" ]; then
+            failed="Defer to the open refresh PR (commenting on it)"
           elif [ "$OPEN_PR_OUTCOME" = "failure" ]; then
             failed="Open pull request for an unusual refresh"
           else
@@ -581,10 +629,9 @@ jobs:
           # did via step outputs: the push to main (pushed + sha) and the PR step
           # (branch + pushed). Every earlier failure leaves changes solely in the
           # ephemeral runner working tree, which is discarded — so nothing persists
-          # to the repository.
-          if [ "${MAIN_PUSHED:-}" = "true" ] && [ "$DISPATCH_OUTCOME" = "success" ]; then
-            raw_state="**The refresh WAS committed to \`main\` as \`${MAIN_SHA}\`, and the datasette image build was started** — the data itself is on its way out. Only the clean-up after it failed."
-          elif [ "${MAIN_PUSHED:-}" = "true" ]; then
+          # to the repository. (After a push to main only the image-build dispatch
+          # can still fail, so "pushed to main" here means "and not dispatched".)
+          if [ "${MAIN_PUSHED:-}" = "true" ]; then
             raw_state="⚠️ **The refresh WAS committed to \`main\` as \`${MAIN_SHA}\`, but the datasette image build was NOT started** — the served data is still the previous day's. Start it by hand: \`gh workflow run docker-data.yaml --ref main\`."
           elif [ "${PR_PUSHED:-}" = "true" ]; then
             raw_state="⚠️ **A branch WAS pushed to origin: \`${PR_BRANCH}\`.** It carries this run's raw-CSV commit, but because the failure was in the PR step **no pull request was opened** — the branch is orphaned. Inspect it, then delete if unwanted: \`git push origin --delete ${PR_BRANCH}\`."
