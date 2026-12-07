@@ -279,20 +279,30 @@ jobs:
           base="$BASE_SHA"
           fallback="the push to main was rejected three times in a row because main kept moving"
 
+          published() {
+            {
+              echo "pushed=true"
+              echo "sha=$1"
+            } >> "$GITHUB_OUTPUT"
+            echo "Committed the refresh to main as $1."
+            exit 0
+          }
+
           for attempt in 1 2 3; do
+            head="$(git rev-parse HEAD)"
             if git push "$remote" HEAD:refs/heads/main; then
-              sha="$(git rev-parse HEAD)"
-              {
-                echo "pushed=true"
-                echo "sha=$sha"
-              } >> "$GITHUB_OUTPUT"
-              echo "Committed the refresh to main as ${sha}."
-              exit 0
+              published "$head"
             fi
-            echo "Push to main rejected (attempt ${attempt}) — checking whether main moved."
+            echo "Push to main failed (attempt ${attempt}) — checking where main is."
 
             git fetch --depth=1 "$remote" main
             tip="$(git rev-parse FETCH_HEAD)"
+            # A push can report failure after the remote has taken it (a connection
+            # dropped on the way back). main is then this very commit: it is
+            # published, and must get its image build — not a PR with nothing in it.
+            if [ "$tip" = "$head" ]; then
+              published "$head"
+            fi
             if [ "$tip" = "$base" ]; then
               fallback="the push to main was rejected although main had not moved (a branch rule this workflow cannot satisfy?)"
               break
@@ -330,12 +340,20 @@ jobs:
       # An earlier unusual refresh may have left a PR open. Every refresh rewrites the
       # same trailing rows, so once a newer one is on main that PR can only conflict
       # — and its content is superseded: this run re-fetched the same days and found
-      # them routine. Close it and delete its branch, saying why. Only PRs from
-      # branches this workflow created (data-refresh/…) are touched, whatever else
-      # carries the label.
+      # them routine. Close it and delete its branch, saying why.
+      #
+      # That reasoning holds only for a PR that is nothing but one refresh of main,
+      # so only such a PR is closed: its branch is one this workflow created
+      # (data-refresh/…), it carries exactly ONE commit, and that commit touches
+      # raw station CSVs only. A refresh dispatched from another branch produces a PR
+      # that also carries that branch's own commits (a historical correction, say);
+      # no later refresh supersedes those, so it is left open for a human.
+      #
+      # `!cancelled()`: the refresh is on main whether or not the image-build
+      # dispatch just above succeeded, so a dispatch failure must not skip this.
       - name: Close superseded refresh PRs
         id: close_superseded
-        if: steps.push_main.outputs.pushed == 'true'
+        if: ${{ !cancelled() && steps.push_main.outputs.pushed == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
@@ -343,8 +361,13 @@ jobs:
         run: |
           set -euo pipefail
           gh pr list --repo "$REPO" --label data-refresh --state open \
-            --json number,headRefName \
-            --jq '.[] | select(.headRefName | startswith("data-refresh/")) | "\(.number) \(.headRefName)"' |
+            --json number,headRefName,commits,files \
+            --jq '.[]
+              | select(.headRefName | startswith("data-refresh/"))
+              | select((.commits | length) == 1)
+              | select((.files | length) > 0)
+              | select(all(.files[]; .path | test("^data/climate-si/data/raw/[A-Za-z_]+\\.csv$")))
+              | "\(.number) \(.headRefName)"' |
           while read -r number branch; do
             echo "Closing superseded refresh PR #${number} (${branch})."
             gh pr close "$number" --repo "$REPO" --comment \
@@ -451,7 +474,8 @@ jobs:
           Check the points listed above against the diff, then merge if the data is
           right. Merging to \`main\` triggers the normal build + datasette image (which
           re-validates). If you leave this open and a later refresh turns out routine,
-          that run commits to \`main\` and closes this PR as superseded.
+          that run commits to \`main\` and closes this PR as superseded — provided
+          this PR holds nothing but the one refresh commit.
           EOF
 
           gh pr create \

@@ -70,7 +70,9 @@ REFRESH_WINDOW_DAYS = 15
 
 # Rows older than this many days before the run must be byte-identical. The slack
 # over REFRESH_WINDOW_DAYS covers the float-digit rewrite of rows that have just left
-# the fetch window, and a refresh that follows one or two skipped runs.
+# the fetch window, and a refresh that follows one or two skipped runs. It covers
+# nothing else: mk_collect does not re-fetch a row older than REFRESH_WINDOW_DAYS, so
+# between the two limits a row may change in its float digits only.
 FROZEN_AFTER_DAYS = REFRESH_WINDOW_DAYS + 3
 
 # A routine refresh appends between 1 and this many days per station.
@@ -92,6 +94,11 @@ MAX_REVISION = {
 # New rows are compared with the station's own history for the same time of year:
 # every earlier year's values within this many calendar days of the new date.
 ENVELOPE_WINDOW_DAYS = 15
+# "Earlier year" means at least this much older than the new row. That leaves out the
+# new row's own season — the weeks just before it, on either side of New Year — so a
+# run of values this classifier admitted cannot widen the range the next one is
+# judged by.
+ENVELOPE_MIN_AGE_DAYS = 183
 # A new temperature may sit this far outside that historical min/max.
 TEMP_ENVELOPE_PAD_C = 3.0
 # A new ET0 may exceed that historical max by this much.
@@ -148,9 +155,17 @@ def _to_float(text: str) -> float:
         return float("nan")
 
 
-def _day_of_year_distance(doy: pd.Series, target: int) -> pd.Series:
-    """Circular distance in days between each day-of-year and ``target``."""
-    d = (doy - target).abs()
+def _season_day(dates: pd.Series) -> pd.Series:
+    """Position of each YYYY-MM-DD date in the year, on one common (leap) calendar,
+    so a given month and day gets the same number whatever its year. Plain
+    day-of-year does not: after February it differs by one between leap and
+    non-leap years, which skews distances — worst across New Year."""
+    return pd.to_datetime("2000" + dates.str[4:], format="%Y-%m-%d").dt.dayofyear
+
+
+def _season_distance(season_day: pd.Series, target: int) -> pd.Series:
+    """Circular distance in days between each ``_season_day`` and ``target``."""
+    d = (season_day - target).abs()
     return np.minimum(d, 366 - d)
 
 
@@ -169,11 +184,15 @@ def _check_new_rows(name: str, old: pd.DataFrame, added: pd.DataFrame) -> list[s
         reasons.append(f"{name}: new row(s) change station metadata {meta_drift}")
 
     hist = old[VALUE_COLUMNS].apply(pd.to_numeric, errors="coerce")
-    hist_doy = pd.to_datetime(old["date"], format="%Y-%m-%d").dt.dayofyear
+    hist_season_day = _season_day(old["date"])
     for _, row in added.iterrows():
         day = row["date"]
-        target = date.fromisoformat(day).timetuple().tm_yday
-        season = hist[_day_of_year_distance(hist_doy, target) <= ENVELOPE_WINDOW_DAYS]
+        target = int(_season_day(pd.Series([day])).iloc[0])
+        # ISO dates order as text, so no date arithmetic on the column is needed.
+        earlier_years = old["date"] < (
+            date.fromisoformat(day) - timedelta(days=ENVELOPE_MIN_AGE_DAYS)).isoformat()
+        season = hist[earlier_years & (
+            _season_distance(hist_season_day, target) <= ENVELOPE_WINDOW_DAYS)]
         if season.empty:
             reasons.append(f"{name}: no history near {day} to compare the new row with")
             continue
@@ -207,8 +226,9 @@ def _check_new_rows(name: str, old: pd.DataFrame, added: pd.DataFrame) -> list[s
 
 def _check_existing_rows(name: str, old: pd.DataFrame, new: pd.DataFrame,
                          run_date: date, stats: dict) -> list[str]:
-    """Rows present before and after: history outside the refresh window must be
-    untouched; inside it only a source upgrade and a bounded revision are routine."""
+    """Rows present before and after, by age: past FROZEN_AFTER_DAYS nothing may
+    change; past the refresh window only float digits may; inside the window a source
+    upgrade and a bounded revision are routine too."""
     reasons: list[str] = []
     o = old.set_index("date")
     n = new.set_index("date").loc[o.index.intersection(new["date"])]
@@ -226,18 +246,26 @@ def _check_existing_rows(name: str, old: pd.DataFrame, new: pd.DataFrame,
             f"{name}: {len(frozen)} row(s) older than {FROZEN_AFTER_DAYS} days "
             f"changed (oldest {min(frozen)}, newest {max(frozen)})")
 
+    # mk_collect re-fetches from this date on; an older row is only re-serialised.
+    window_start = (run_date - timedelta(days=REFRESH_WINDOW_DAYS)).isoformat()
+    not_refetched: list[str] = []
     over_limit: list[tuple[float, str, str]] = []
     for day in changed_dates:
         if day < cutoff:
             continue
+        refetched = day >= window_start
         before, after = o.loc[day], n.loc[day]
 
         meta_drift = [c for c in META_COLUMNS if before[c] != after[c]]
         if meta_drift:
             reasons.append(f"{name}: station metadata {meta_drift} changed on {day}")
 
+        substantive = False  # more than float digits moved on this row
         if before["source"] != after["source"]:
-            if (before["source"], after["source"]) == ("era5t", "era5"):
+            substantive = True
+            if not refetched:
+                pass  # reported below, with the other not-re-fetched rows
+            elif (before["source"], after["source"]) == ("era5t", "era5"):
                 stats["relabels"] += 1
             else:
                 reasons.append(
@@ -252,12 +280,22 @@ def _check_existing_rows(name: str, old: pd.DataFrame, new: pd.DataFrame,
             if delta <= FLOAT_NOISE:
                 stats["float_rewrites"] += 1
                 continue
+            substantive = True
+            if not refetched:
+                continue
             revised = True
             stats["max_revision"][col] = max(stats["max_revision"].get(col, 0.0), delta)
             if not delta <= MAX_REVISION[col]:  # `not <=` also catches NaN
                 over_limit.append((delta, col, day))
         stats["revised_rows"] += revised
+        if substantive and not refetched:
+            not_refetched.append(day)
 
+    if not_refetched:
+        reasons.append(
+            f"{name}: {len(not_refetched)} row(s) older than the "
+            f"{REFRESH_WINDOW_DAYS}-day refresh window changed by more than float "
+            f"digits (oldest {min(not_refetched)}, newest {max(not_refetched)})")
     if over_limit:
         delta, col, day = max(over_limit)
         reasons.append(

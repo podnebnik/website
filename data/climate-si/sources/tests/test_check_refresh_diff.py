@@ -191,6 +191,21 @@ def test_history_outside_window_changed(old, new, config):
     _expect_unusual(old, new, config, f"older than {c.FROZEN_AFTER_DAYS} days changed")
 
 
+def test_revision_outside_refresh_window(old, new, config):
+    # Within FROZEN_AFTER_DAYS, but mk_collect no longer re-fetches this row: its
+    # float digits may move (test_float_digit_rewrite_is_routine), its value may not —
+    # even by an amount that would be a routine revision inside the window.
+    _set(new, _day(c.REFRESH_WINDOW_DAYS + 1), "temperature_max", "10.5")
+    _expect_unusual(old, new, config,
+                    f"older than the {c.REFRESH_WINDOW_DAYS}-day refresh window changed")
+
+
+def test_source_upgrade_outside_refresh_window(old, new, config):
+    _set(old, _day(c.REFRESH_WINDOW_DAYS + 1), "source", "era5t")
+    _expect_unusual(old, new, config,
+                    f"older than the {c.REFRESH_WINDOW_DAYS}-day refresh window changed")
+
+
 def test_metadata_changed(old, new, config):
     _set(new, _day(3), "elevation_era5_m", "9999.0")
     _expect_unusual(old, new, config, "station metadata ['elevation_era5_m'] changed")
@@ -232,6 +247,26 @@ def test_new_row_changes_metadata(old, new, config):
 def test_new_temperature_outside_seasonal_range(old, new, config, column, value):
     _set(new, YESTERDAY, column, str(value))
     _expect_unusual(old, new, config, "outside the station's range for this time of year")
+
+
+def test_recent_days_do_not_widen_the_seasonal_range(old, new, config):
+    # The last days already on file ran 4 °C above anything earlier years saw. They
+    # are this season, not history: the new row is still judged against 10 + pad.
+    for days_ago in range(2, 11):
+        _set(old, _day(days_ago), "temperature_max", "14.0")
+        _set(new, _day(days_ago), "temperature_max", "14.0")
+    _set(new, YESTERDAY, "temperature_max", str(14.0 + c.TEMP_ENVELOPE_PAD_C - 1))
+    _expect_unusual(old, new, config, "outside the station's range for this time of year")
+
+
+def test_season_distance_uses_one_calendar_across_new_year():
+    # 17 December is 15 days before 1 January in every year; plain day-of-year puts
+    # it 16 away in a non-leap year and would drop it from a ±15-day window.
+    target = int(c._season_day(pd.Series(["2025-01-01"])).iloc[0])
+    history = pd.Series(["2023-12-17", "2024-12-17", "2023-12-16", "2024-01-16",
+                         "2023-01-17", "2024-01-01"])
+    distance = c._season_distance(c._season_day(history), target)
+    assert distance.tolist() == [15, 15, 16, 15, 16, 0]
 
 
 def test_new_precipitation_record(old, new, config):

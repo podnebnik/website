@@ -208,7 +208,8 @@ limits are at the top of that file. The main things that make a refresh unusual:
 
 - a station did not get exactly the same 1–3 new consecutive days as the others,
   ending yesterday;
-- any existing row was deleted, or a row older than 18 days changed at all;
+- any existing row was deleted, a row older than 18 days changed at all, or a
+  row older than 15 days changed by more than its trailing float digits;
 - a station's coordinates or elevations changed;
 - an existing value inside the 15-day refresh window was revised by more than
   1.5 °C, 15 mm of precipitation, or 0.5 mm of ET0;
@@ -224,7 +225,9 @@ An extreme but real weather day (a new rainfall record, for instance) is the
 most likely cause, and is fine to merge. If the data looks wrong, leave the PR
 open: the next day's run re-fetches the same days. If it is still unusual you
 get a new PR; if it now looks routine it is committed to `main` and the old PR
-is closed as superseded.
+is closed as superseded. (Only a PR that holds nothing but the one refresh
+commit is closed this way. A refresh PR opened from another branch also carries
+that branch's commits and stays open until a person deals with it.)
 
 Merging a refresh PR triggers the datasette image build in the usual way.
 
