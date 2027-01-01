@@ -52,7 +52,7 @@
     "sass": "^1.105.2",
     "sharp": "^0.35.5",
     "typescript": "~7.0.2",
-    "vite": "~8.3.5",
+    "vite": "~8.4.6",
     "vite-plugin-solid": "^2.11.14",
     "vitest": "^5.0.5"
   },
