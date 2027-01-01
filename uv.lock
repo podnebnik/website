@@ -212,7 +212,7 @@ wheels = [
 
 [[package]]
 name = "datasette"
-version = "0.65.5"
+version = "0.65.7"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiofiles" },
@@ -236,9 +236,9 @@ dependencies = [
     { name = "typing-extensions" },
     { name = "uvicorn" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/98/4a/75224122c9cc725b6dcc9466fff8a720c99a2d7b67ce866a82c52a5f2141/datasette-0.65.5.tar.gz", hash = "sha256:8d16ab1bf9a2753089cd3cb079045885d440f11267973e89e08e7fecf555264a", size = 416175, upload-time = "2026-09-17T00:00:08.656Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/9c/02/9eeb44b10cb46790cd959777af156582a1b0de527c25fbfae4a9fe2b5a3c/datasette-0.65.7.tar.gz", hash = "sha256:f0bc2b58129f88ad8b46bdaf35f6e036883b326cdeb922e29739427d35aa16ee", size = 417157, upload-time = "2026-12-08T03:37:25.464Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/b0/11/c30114a7f78ed33a13d7e98421f2ca1e1ead61a7441b745663e20f31bc4c/datasette-0.65.5-py3-none-any.whl", hash = "sha256:ca5faf528d4c1acc22e78b0274257435683ae6c75cf275939f2b92a10e498dbb", size = 399477, upload-time = "2026-09-17T00:00:06.814Z" },
+    { url = "https://files.pythonhosted.org/packages/5c/f6/ee8bdb9c1c2022ee732da59c22664fe1fd3d312adb5d2b347206f037df27/datasette-0.65.7-py3-none-any.whl", hash = "sha256:7c4469c24061be34643e6a807055d3d39969df9484dd8bc16757c1eb1d2a81df", size = 399703, upload-time = "2026-12-08T03:37:24.06Z" },
 ]
 
 [[package]]
