@@ -11,7 +11,7 @@ dependencies = [
 [dependency-groups]
 build = [
     "colorama",
-    "frictionless==5.19.*",
+    "frictionless>=5.19,<5.22",
     "invoke",
     "sqlite-utils",
 ]
